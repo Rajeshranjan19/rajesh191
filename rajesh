@@ -1,0 +1,744 @@
+# Monorepo layout
+
+```
+project/
+├─ server/                  # CodeIgniter 4 API
+│  ├─ app/
+│  │  ├─ Config/
+│  │  │  ├─ Filters.php
+│  │  │  └─ Routes.php
+│  │  ├─ Controllers/
+│  │  │  ├─ AuthController.php
+│  │  │  └─ TeacherController.php
+│  │  ├─ Filters/
+│  │  │  └─ JwtAuthFilter.php
+│  │  ├─ Models/
+│  │  │  ├─ AuthUserModel.php
+│  │  │  └─ TeacherModel.php
+│  │  └─ Database/Migrations/
+│  │     ├─ 2025-09-01-000001_CreateAuthUsers.php
+│  │     └─ 2025-09-01-000002_CreateTeachers.php
+│  ├─ composer.json
+│  ├─ .env.example
+│  └─ public/index.php
+└─ client/                  # React (Vite) UI
+   ├─ index.html
+   └─ src/
+      ├─ main.jsx
+      ├─ App.jsx
+      ├─ api.js
+      ├─ components/ProtectedRoute.jsx
+      └─ pages/
+         ├─ Login.jsx
+         ├─ Register.jsx
+         ├─ Teachers.jsx
+         └─ Users.jsx
+```
+
+---
+
+## server/composer.json
+```json
+{
+  "name": "demo/ci4-jwt",
+  "type": "project",
+  "require": {
+    "php": ">=8.1",
+    "codeigniter4/framework": "^4.4",
+    "firebase/php-jwt": "^6.10"
+  },
+  "scripts": {
+    "post-update-cmd": [
+      "php spark migrate"
+    ]
+  }
+}
+```
+
+## server/.env.example
+```dotenv
+app.baseURL = 'http://localhost:8080/'
+app.CSPEnabled = false
+
+# DB: choose mysql or pgsql (uncomment the one you use)
+
+database.default.hostname = localhost
+# --- MySQL ---
+# database.default.DBDriver = MySQLi
+# database.default.database = ci_auth
+# database.default.username = root
+# database.default.password = ''
+# database.default.DBPrefix =
+
+# --- PostgreSQL ---
+# database.default.DBDriver = Postgre
+# database.default.database = ci_auth
+# database.default.username = postgres
+# database.default.password = postgres
+# database.default.port     = 5432
+
+# JWT
+JWT_SECRET = "change-me-very-secret"
+JWT_TTL = 3600
+```
+
+---
+
+## server/app/Database/Migrations/2025-09-01-000001_CreateAuthUsers.php
+```php
+<?php
+namespace App\Database\Migrations;
+
+use CodeIgniter\Database\Migration;
+
+class CreateAuthUsers extends Migration
+{
+    public function up()
+    {
+        $this->forge->addField([
+            'id'          => ['type' => 'INT','constraint' => 11,'unsigned' => true,'auto_increment' => true],
+            'email'       => ['type' => 'VARCHAR','constraint' => 191,'unique' => true],
+            'first_name'  => ['type' => 'VARCHAR','constraint' => 100],
+            'last_name'   => ['type' => 'VARCHAR','constraint' => 100],
+            'password'    => ['type' => 'VARCHAR','constraint' => 255],
+            'is_active'   => ['type' => 'TINYINT','default' => 1],
+            'created_at'  => ['type' => 'DATETIME','null' => true],
+            'updated_at'  => ['type' => 'DATETIME','null' => true],
+        ]);
+        $this->forge->addKey('id', true);
+        $this->forge->createTable('auth_user');
+    }
+
+    public function down()
+    {
+        $this->forge->dropTable('auth_user');
+    }
+}
+```
+
+## server/app/Database/Migrations/2025-09-01-000002_CreateTeachers.php
+```php
+<?php
+namespace App\Database\Migrations;
+
+use CodeIgniter\Database\Migration;
+
+class CreateTeachers extends Migration
+{
+    public function up()
+    {
+        $this->forge->addField([
+            'id'             => ['type' => 'INT','constraint' => 11,'unsigned' => true,'auto_increment' => true],
+            'user_id'        => ['type' => 'INT','constraint' => 11,'unsigned' => true],
+            'university_name'=> ['type' => 'VARCHAR','constraint' => 150],
+            'gender'         => ['type' => 'VARCHAR','constraint' => 10],
+            'year_joined'    => ['type' => 'INT','constraint' => 4],
+            'created_at'     => ['type' => 'DATETIME','null' => true],
+            'updated_at'     => ['type' => 'DATETIME','null' => true],
+        ]);
+        $this->forge->addKey('id', true);
+        $this->forge->addForeignKey('user_id', 'auth_user', 'id', 'CASCADE', 'CASCADE');
+        $this->forge->createTable('teachers');
+    }
+
+    public function down()
+    {
+        $this->forge->dropTable('teachers');
+    }
+}
+```
+
+---
+
+## server/app/Models/AuthUserModel.php
+```php
+<?php
+namespace App\Models;
+
+use CodeIgniter\Model;
+
+class AuthUserModel extends Model
+{
+    protected $table = 'auth_user';
+    protected $primaryKey = 'id';
+    protected $allowedFields = ['email','first_name','last_name','password','is_active'];
+    protected $useTimestamps = true;
+    protected $returnType = 'array';
+}
+```
+
+## server/app/Models/TeacherModel.php
+```php
+<?php
+namespace App\Models;
+
+use CodeIgniter\Model;
+
+class TeacherModel extends Model
+{
+    protected $table = 'teachers';
+    protected $primaryKey = 'id';
+    protected $allowedFields = ['user_id','university_name','gender','year_joined'];
+    protected $useTimestamps = true;
+    protected $returnType = 'array';
+}
+```
+
+---
+
+## server/app/Filters/JwtAuthFilter.php
+```php
+<?php
+namespace App\Filters;
+
+use CodeIgniter\HTTP\RequestInterface;
+use CodeIgniter\HTTP\ResponseInterface;
+use CodeIgniter\Filters\FilterInterface;
+use Firebase\JWT\JWT;
+use Firebase\JWT\Key;
+
+class JwtAuthFilter implements FilterInterface
+{
+    public function before(RequestInterface $request, $arguments = null)
+    {
+        $header = $request->getHeaderLine('Authorization');
+        if (! $header || ! str_starts_with($header, 'Bearer ')) {
+            return service('response')->setJSON(['message' => 'Missing Bearer token'])->setStatusCode(401);
+        }
+        $token = substr($header, 7);
+        try {
+            $secret = getenv('JWT_SECRET');
+            $decoded = JWT::decode($token, new Key($secret, 'HS256'));
+            // Attach user id to request for controllers
+            $request->user = $decoded->sub ?? null;
+        } catch (\Throwable $e) {
+            return service('response')->setJSON(['message' => 'Invalid/expired token','error'=>$e->getMessage()])->setStatusCode(401);
+        }
+    }
+
+    public function after(RequestInterface $request, ResponseInterface $response, $arguments = null)
+    {
+        // no-op
+    }
+}
+```
+
+## server/app/Controllers/AuthController.php
+```php
+<?php
+namespace App\Controllers;
+
+use App\Models\AuthUserModel;
+use App\Models\TeacherModel;
+use CodeIgniter\RESTful\ResourceController;
+use Firebase\JWT\JWT;
+
+class AuthController extends ResourceController
+{
+    protected $format = 'json';
+
+    // 6) Single POST to insert into both tables (transactional)
+    public function register()
+    {
+        $rules = [
+            'email' => 'required|valid_email|is_unique[auth_user.email]',
+            'first_name' => 'required',
+            'last_name' => 'required',
+            'password' => 'required|min_length[6]',
+            'university_name' => 'required',
+            'gender' => 'required|in_list[male,female,other]',
+            'year_joined' => 'required|integer|greater_than_equal_to[1900]'
+        ];
+        if (! $this->validate($rules)) {
+            return $this->failValidationErrors($this->validator->getErrors());
+        }
+
+        $db = \Config\Database::connect();
+        $db->transStart();
+
+        $users = new AuthUserModel();
+        $userId = $users->insert([
+            'email' => $this->request->getPost('email'),
+            'first_name' => $this->request->getPost('first_name'),
+            'last_name' => $this->request->getPost('last_name'),
+            'password' => password_hash($this->request->getPost('password'), PASSWORD_DEFAULT),
+        ], true);
+
+        $teachers = new TeacherModel();
+        $teachers->insert([
+            'user_id' => $userId,
+            'university_name' => $this->request->getPost('university_name'),
+            'gender' => $this->request->getPost('gender'),
+            'year_joined' => (int)$this->request->getPost('year_joined'),
+        ]);
+
+        $db->transComplete();
+
+        if ($db->transStatus() === false) {
+            return $this->failServerError('Failed to create user');
+        }
+
+        return $this->respondCreated(['id' => $userId]);
+    }
+
+    // 2) Login -> 3) issue JWT
+    public function login()
+    {
+        $email = $this->request->getPost('email');
+        $password = $this->request->getPost('password');
+        if (!$email || !$password) return $this->failValidationErrors(['email' => 'required','password'=>'required']);
+
+        $users = new AuthUserModel();
+        $user = $users->where('email', $email)->first();
+        if (! $user || ! password_verify($password, $user['password'])) {
+            return $this->failUnauthorized('Invalid credentials');
+        }
+        if (! $user['is_active']) {
+            return $this->failForbidden('Inactive user');
+        }
+
+        $now = time();
+        $payload = [
+            'iss' => base_url(),
+            'sub' => $user['id'],
+            'iat' => $now,
+            'exp' => $now + (int) getenv('JWT_TTL'),
+            'email' => $user['email']
+        ];
+        $token = JWT::encode($payload, getenv('JWT_SECRET'), 'HS256');
+
+        return $this->respond(['token' => $token,'user' => [
+            'id' => $user['id'],
+            'email' => $user['email'],
+            'first_name' => $user['first_name'],
+            'last_name' => $user['last_name']
+        ]]);
+    }
+
+    public function me()
+    {
+        $userId = $this->request->user ?? null;
+        if (!$userId) return $this->failUnauthorized('No user');
+        $users = new AuthUserModel();
+        $user = $users->find($userId);
+        return $this->respond($user);
+    }
+}
+```
+
+## server/app/Controllers/TeacherController.php
+```php
+<?php
+namespace App\Controllers;
+
+use App\Models\TeacherModel;
+use CodeIgniter\RESTful\ResourceController;
+
+class TeacherController extends ResourceController
+{
+    protected $format = 'json';
+
+    // 3) Protected endpoint demonstrating token-based auth
+    public function index()
+    {
+        $model = new TeacherModel();
+        $data = $model->select('teachers.*, auth_user.email, auth_user.first_name, auth_user.last_name')
+            ->join('auth_user', 'auth_user.id = teachers.user_id')
+            ->findAll();
+        return $this->respond($data);
+    }
+}
+```
+
+## server/app/Config/Filters.php
+```php
+<?php
+namespace App\Config;
+
+use CodeIgniter\Config\BaseConfig;
+
+class Filters extends BaseConfig
+{
+    public array $aliases = [
+        'csrf'    => \CodeIgniter\Filters\CSRF::class,
+        'toolbar' => \CodeIgniter\Filters\DebugToolbar::class,
+        'jwt'     => \App\Filters\JwtAuthFilter::class,
+    ];
+
+    public array $globals = [
+        'before' => [],
+        'after'  => ['toolbar'],
+    ];
+
+    public array $methods = [];
+
+    public array $filters = [
+        'jwt' => [
+            'before' => [
+                'api/me',
+                'api/teachers',
+            ],
+        ],
+    ];
+}
+```
+
+## server/app/Config/Routes.php
+```php
+<?php
+use CodeIgniter\Router\RouteCollection;
+
+/** @var RouteCollection $routes */
+$routes->setDefaultNamespace('App\\Controllers');
+$routes->setDefaultController('Home');
+$routes->setDefaultMethod('index');
+
+// 2) Basic auth APIs and 6) single POST for both tables
+$routes->post('api/auth/register', 'AuthController::register'); // inserts into auth_user + teachers
+$routes->post('api/auth/login', 'AuthController::login');
+
+// 3) Protected endpoints (via JwtAuthFilter in Filters.php)
+$routes->get('api/me', 'AuthController::me');
+$routes->get('api/teachers', 'TeacherController::index');
+```
+
+---
+
+## Quick start (server)
+```bash
+cd server
+cp .env.example .env
+composer install
+php spark migrate
+php spark serve
+```
+
+**Register (single POST writes to both tables)**
+```
+POST /api/auth/register
+Content-Type: application/json
+{
+  "email": "t1@example.com",
+  "first_name": "Ada",
+  "last_name": "Lovelace",
+  "password": "secret123",
+  "university_name": "IIT Bombay",
+  "gender": "female",
+  "year_joined": 2019
+}
+```
+**Login**
+```
+POST /api/auth/login
+{
+  "email": "t1@example.com", "password": "secret123"
+}
+```
+**Use token**
+```
+GET /api/teachers
+Authorization: Bearer <token>
+```
+
+---
+
+# React App (Vite)
+
+## client/index.html
+```html
+<!doctype html>
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CI4 + React Auth</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
+```
+
+## client/src/main.jsx
+```jsx
+import React from 'react'
+import { createRoot } from 'react-dom/client'
+import { BrowserRouter } from 'react-router-dom'
+import App from './App'
+
+createRoot(document.getElementById('root')).render(
+  <BrowserRouter>
+    <App />
+  </BrowserRouter>
+)
+```
+
+## client/src/api.js
+```js
+const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8080';
+
+export const getToken = () => localStorage.getItem('token');
+export const setToken = (t) => localStorage.setItem('token', t);
+export const clearToken = () => localStorage.removeItem('token');
+
+export async function api(path, { method = 'GET', body, auth = false } = {}) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (auth && getToken()) headers['Authorization'] = `Bearer ${getToken()}`;
+  const res = await fetch(`${API_BASE}${path}`, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  if (!res.ok) throw new Error((await res.json()).message || 'Request failed');
+  return res.json();
+}
+```
+
+## client/src/components/ProtectedRoute.jsx
+```jsx
+import React from 'react'
+import { Navigate } from 'react-router-dom'
+import { getToken } from '../api'
+
+export default function ProtectedRoute({ children }) {
+  return getToken() ? children : <Navigate to="/login" replace />
+}
+```
+
+## client/src/App.jsx
+```jsx
+import React from 'react'
+import { Routes, Route, Link, useNavigate } from 'react-router-dom'
+import Login from './pages/Login'
+import Register from './pages/Register'
+import Teachers from './pages/Teachers'
+import Users from './pages/Users'
+import ProtectedRoute from './components/ProtectedRoute'
+import { clearToken } from './api'
+
+export default function App(){
+  const nav = useNavigate();
+  return (
+    <div style={{ fontFamily: 'system-ui', padding: 16 }}>
+      <nav style={{ display: 'flex', gap: 12, marginBottom: 16 }}>
+        <Link to="/">Home</Link>
+        <Link to="/teachers">Teachers</Link>
+        <Link to="/users">Users</Link>
+        <Link to="/register">Register</Link>
+        <Link to="/login">Login</Link>
+        <button onClick={()=>{clearToken(); nav('/login')}}>Logout</button>
+      </nav>
+      <Routes>
+        <Route path="/" element={<div>Welcome to CI4 + React JWT demo</div>} />
+        <Route path="/register" element={<Register />} />
+        <Route path="/login" element={<Login />} />
+        <Route path="/teachers" element={<ProtectedRoute><Teachers /></ProtectedRoute>} />
+        <Route path="/users" element={<ProtectedRoute><Users /></ProtectedRoute>} />
+      </Routes>
+    </div>
+  )
+}
+```
+
+## client/src/pages/Register.jsx
+```jsx
+import React, { useState } from 'react'
+import { api } from '../api'
+
+export default function Register(){
+  const [form, setForm] = useState({
+    email: '', first_name: '', last_name: '', password: '',
+    university_name: '', gender: 'other', year_joined: new Date().getFullYear()
+  })
+  const [msg, setMsg] = useState('')
+
+  const onSubmit = async (e) => {
+    e.preventDefault()
+    try{
+      const res = await api('/api/auth/register', { method:'POST', body: form })
+      setMsg(`User created with id ${res.id}`)
+    }catch(err){ setMsg(err.message) }
+  }
+
+  return (
+    <form onSubmit={onSubmit} style={{ display:'grid', gap: 8, maxWidth: 440 }}>
+      <h2>Register (creates auth_user + teachers)</h2>
+      {['email','first_name','last_name','password','university_name','gender','year_joined'].map(k=> (
+        <label key={k}>
+          {k}
+          <input type={k==='password'?'password': (k==='year_joined'?'number':'text')}
+            value={form[k]}
+            onChange={e=>setForm({...form,[k]: e.target.value})}
+            required/>
+        </label>
+      ))}
+      <button type="submit">Create</button>
+      <div>{msg}</div>
+    </form>
+  )
+}
+```
+
+## client/src/pages/Login.jsx
+```jsx
+import React, { useState } from 'react'
+import { api, setToken } from '../api'
+import { useNavigate } from 'react-router-dom'
+
+export default function Login(){
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
+  const [msg, setMsg] = useState('')
+  const nav = useNavigate()
+
+  const onSubmit = async (e)=>{
+    e.preventDefault()
+    try{
+      const res = await api('/api/auth/login', { method:'POST', body: { email, password } })
+      setToken(res.token)
+      setMsg('Logged in')
+      nav('/teachers')
+    }catch(err){ setMsg(err.message) }
+  }
+
+  return (
+    <form onSubmit={onSubmit} style={{ display:'grid', gap: 8, maxWidth: 400 }}>
+      <h2>Login</h2>
+      <label>Email <input value={email} onChange={e=>setEmail(e.target.value)} required/></label>
+      <label>Password <input type="password" value={password} onChange={e=>setPassword(e.target.value)} required/></label>
+      <button>Login</button>
+      <div>{msg}</div>
+    </form>
+  )
+}
+```
+
+## client/src/pages/Teachers.jsx
+```jsx
+import React, { useEffect, useState } from 'react'
+import { api } from '../api'
+
+export default function Teachers(){
+  const [rows, setRows] = useState([])
+  const [err, setErr] = useState('')
+
+  useEffect(()=>{
+    api('/api/teachers', { auth: true })
+      .then(setRows)
+      .catch(e=>setErr(e.message))
+  },[])
+
+  return (
+    <div>
+      <h2>Teachers</h2>
+      {err && <div>{err}</div>}
+      <table border="1" cellPadding="6">
+        <thead>
+          <tr>
+            <th>ID</th><th>Email</th><th>Name</th><th>University</th><th>Gender</th><th>Year Joined</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map(r=> (
+            <tr key={r.id}>
+              <td>{r.id}</td>
+              <td>{r.email}</td>
+              <td>{r.first_name} {r.last_name}</td>
+              <td>{r.university_name}</td>
+              <td>{r.gender}</td>
+              <td>{r.year_joined}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+```
+
+## client/src/pages/Users.jsx
+```jsx
+import React, { useEffect, useState } from 'react'
+import { api } from '../api'
+
+export default function Users(){
+  const [me, setMe] = useState(null)
+  const [err, setErr] = useState('')
+
+  useEffect(()=>{ api('/api/me', { auth:true }).then(setMe).catch(e=>setErr(e.message)) },[])
+
+  return (
+    <div>
+      <h2>Current User</h2>
+      {err && <div>{err}</div>}
+      {me && (
+        <ul>
+          <li>ID: {me.id}</li>
+          <li>Email: {me.email}</li>
+          <li>Name: {me.first_name} {me.last_name}</li>
+          <li>Active: {me.is_active ? 'Yes':'No'}</li>
+        </ul>
+      )}
+    </div>
+  )
+}
+```
+
+---
+
+# SQL DDL (manual option)
+
+### MySQL
+```sql
+CREATE TABLE auth_user (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  email VARCHAR(191) NOT NULL UNIQUE,
+  first_name VARCHAR(100) NOT NULL,
+  last_name VARCHAR(100) NOT NULL,
+  password VARCHAR(255) NOT NULL,
+  is_active TINYINT DEFAULT 1,
+  created_at DATETIME NULL,
+  updated_at DATETIME NULL
+);
+
+CREATE TABLE teachers (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  user_id INT NOT NULL,
+  university_name VARCHAR(150) NOT NULL,
+  gender VARCHAR(10) NOT NULL,
+  year_joined INT NOT NULL,
+  created_at DATETIME NULL,
+  updated_at DATETIME NULL,
+  CONSTRAINT fk_teacher_user FOREIGN KEY (user_id) REFERENCES auth_user(id) ON DELETE CASCADE ON UPDATE CASCADE
+);
+```
+
+### PostgreSQL
+```sql
+CREATE TABLE auth_user (
+  id SERIAL PRIMARY KEY,
+  email VARCHAR(191) UNIQUE NOT NULL,
+  first_name VARCHAR(100) NOT NULL,
+  last_name VARCHAR(100) NOT NULL,
+  password VARCHAR(255) NOT NULL,
+  is_active SMALLINT DEFAULT 1,
+  created_at TIMESTAMP NULL,
+  updated_at TIMESTAMP NULL
+);
+
+CREATE TABLE teachers (
+  id SERIAL PRIMARY KEY,
+  user_id INT NOT NULL REFERENCES auth_user(id) ON DELETE CASCADE ON UPDATE CASCADE,
+  university_name VARCHAR(150) NOT NULL,
+  gender VARCHAR(10) NOT NULL,
+  year_joined INT NOT NULL,
+  created_at TIMESTAMP NULL,
+  updated_at TIMESTAMP NULL
+);
+```
+
+---
+
+# Notes
+- Token-based auth is enforced via `JwtAuthFilter` on `/api/me` and `/api/teachers`.
+- Registration uses a **single POST** that writes to `auth_user` and `teachers` within a DB transaction to maintain the 1–1 relationship.
+- Passwords are stored hashed (`password_hash`).
+- Swap MySQL/PostgreSQL by editing `.env` driver settings and credentials.
+- In production, set strong `JWT_SECRET`, enable CORS as needed (add a CORS filter or middleware), and serve the React app separately (e.g., Nginx) pointing `VITE_API_BASE` to your API URL.
